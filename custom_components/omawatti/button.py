@@ -46,6 +46,11 @@ class OmaWattiRefreshButton(
             model="OmaWatti API",
         )
 
+    @property
+    def available(self) -> bool:
+        """Keep manual refresh button pressable even after a transient fetch error."""
+        return True
+
     async def async_press(self) -> None:
         """Trigger immediate coordinator refresh."""
         await self.coordinator.async_request_refresh()

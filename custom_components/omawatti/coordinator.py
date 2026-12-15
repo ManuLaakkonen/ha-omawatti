@@ -36,6 +36,7 @@ from .api import (
     OmaWattiApiError,
     OmaWattiAuthError,
     OmaWattiClient,
+    OmaWattiOutageError,
     aggregate_quarterly_to_hourly,
     build_cumulative_statistics,
     build_mean_statistics,
@@ -118,10 +119,20 @@ class OmaWattiCoordinator(DataUpdateCoordinator[dict[str, dict[str, MetricSummar
     async def _async_update_data(self) -> dict[str, dict[str, MetricSummary]]:
         """Fetch latest readings, update external statistics, and return summaries."""
         async with self._sync_lock:
-            return await self._async_sync_contracts(
-                contracts=self.contracts,
-                override_start_date=None,
-            )
+            try:
+                return await self._async_sync_contracts(
+                    contracts=self.contracts,
+                    override_start_date=None,
+                )
+            except OmaWattiOutageError as err:
+                if self.data is not None:
+                    _LOGGER.warning(
+                        "Skipping OmaWatti refresh during active maintenance outage; "
+                        "retaining previous summary values: %s",
+                        err,
+                    )
+                    return self.data
+                raise UpdateFailed(str(err)) from err
 
     async def async_import_history(
         self,
@@ -151,10 +162,13 @@ class OmaWattiCoordinator(DataUpdateCoordinator[dict[str, dict[str, MetricSummar
             return 0
 
         async with self._sync_lock:
-            updated = await self._async_sync_contracts(
-                contracts=target_contracts,
-                override_start_date=start_date,
-            )
+            try:
+                updated = await self._async_sync_contracts(
+                    contracts=target_contracts,
+                    override_start_date=start_date,
+                )
+            except OmaWattiOutageError as err:
+                raise UpdateFailed(str(err)) from err
 
         merged = dict(self.data or {})
         merged.update(updated)
@@ -174,6 +188,8 @@ class OmaWattiCoordinator(DataUpdateCoordinator[dict[str, dict[str, MetricSummar
 
         try:
             await self.client.async_authenticate()
+        except OmaWattiOutageError:
+            raise
         except OmaWattiAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except OmaWattiApiError as err:
@@ -225,6 +241,8 @@ class OmaWattiCoordinator(DataUpdateCoordinator[dict[str, dict[str, MetricSummar
                         date_to=today,
                         local_tz=local_tz,
                     )
+            except OmaWattiOutageError:
+                raise
             except OmaWattiAuthError as err:
                 raise ConfigEntryAuthFailed(str(err)) from err
             except OmaWattiApiError as err:

@@ -7,6 +7,7 @@ from datetime import date, timedelta
 DOMAIN = "omawatti"
 
 API_BASE_URL = "https://omawatti.lahtienergia.fi/backend/api/v1/enduser"
+API_OUTAGE_URL = "https://omawatti.lahtienergia.fi/backend/api/v1/outage"
 
 ENDPOINT_AUTHENTICATE = "authenticate"
 ENDPOINT_CONTRACTS = "contracts"
@@ -15,6 +16,9 @@ ENDPOINT_HEAT_ENERGY = "heat-energy"
 ENDPOINT_HEAT_WATERFLOW = "heat-waterflow"
 ENDPOINT_HEAT_WATERIN = "heat-waterin"
 ENDPOINT_HEAT_WATEROUT = "heat-waterout"
+
+OUTAGE_ROUTES_AUTH: tuple[str, ...] = ("all",)
+OUTAGE_ROUTES_ALL: tuple[str, ...] = ("all", "usage-statistics")
 
 USAGE_TYPE_ELECTRICITY = "ELE"
 USAGE_TYPE_HEATING = "HEA"
@@ -34,6 +38,7 @@ DEFAULT_LOOKBACK_DAYS = 10
 MIN_IMPORT_START_DATE = date(2000, 1, 1)
 TOKEN_TTL_SECONDS = 3000  # Refresh proactively before 3600 s JWT expiry
 REQUEST_TIMEOUT_SECONDS = 60
+OUTAGE_TIMEOUT_SECONDS = 10
 UPDATE_INTERVAL = timedelta(hours=6)
 
 SERVICE_IMPORT_HISTORY = "import_history"

@@ -6,6 +6,7 @@ import asyncio
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
+import logging
 import re
 import time
 from typing import TYPE_CHECKING, Any
@@ -13,8 +14,12 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .const import (
     API_BASE_URL,
+    API_OUTAGE_URL,
     ENDPOINT_AUTHENTICATE,
     ENDPOINT_CONTRACTS,
+    OUTAGE_ROUTES_ALL,
+    OUTAGE_ROUTES_AUTH,
+    OUTAGE_TIMEOUT_SECONDS,
     REQUEST_TIMEOUT_SECONDS,
     TOKEN_TTL_SECONDS,
     USAGE_TYPE_ELECTRICITY,
@@ -23,6 +28,8 @@ from .const import (
 
 if TYPE_CHECKING:
     import aiohttp
+
+_LOGGER = logging.getLogger(__name__)
 
 try:
     HELSINKI_TZ: tzinfo = ZoneInfo("Europe/Helsinki")
@@ -51,6 +58,29 @@ class OmaWattiAuthError(OmaWattiError):
 
 class OmaWattiApiError(OmaWattiError):
     """Transient network, HTTP, or API payload error."""
+
+
+@dataclass(frozen=True, slots=True)
+class OutageInfo:
+    """Active OmaWatti maintenance outage notice."""
+
+    description: str
+    route: str
+    starts_at: datetime | None = None
+    ends_at: datetime | None = None
+
+
+class OmaWattiOutageError(OmaWattiApiError):
+    """Active maintenance outage reported by OmaWatti."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        outage: OutageInfo | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.outage = outage
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +244,76 @@ def _parse_iso_datetime(time_str: str) -> datetime | None:
         return datetime.fromisoformat(time_str)
     except ValueError:
         return None
+
+
+def parse_active_outage(
+    body: Any,
+    *,
+    now: datetime | None = None,
+    routes: tuple[str, ...] = OUTAGE_ROUTES_ALL,
+) -> OutageInfo | None:
+    """Return the first active maintenance outage matching `routes`, or None."""
+    if not isinstance(body, dict):
+        return None
+    data = body.get("data")
+    if not isinstance(data, dict):
+        return None
+    entities = data.get("entities")
+    if not isinstance(entities, list):
+        return None
+
+    ref_now = now if now is not None else datetime.now(UTC)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=UTC)
+    else:
+        ref_now = ref_now.astimezone(UTC)
+
+    allowed_routes = {r.lower() for r in routes}
+
+    for item in entities:
+        if not isinstance(item, dict):
+            continue
+        published = item.get("published")
+        if not isinstance(published, dict) or published.get("active") is not True:
+            continue
+
+        route = str(item.get("route") or "").strip().lower()
+        if route and route not in allowed_routes:
+            continue
+
+        starts_at = _parse_iso_datetime(str(published.get("from") or ""))
+        if starts_at is not None:
+            starts_utc = (
+                starts_at.astimezone(UTC)
+                if starts_at.tzinfo is not None
+                else starts_at.replace(tzinfo=UTC)
+            )
+            if ref_now < starts_utc - timedelta(minutes=5):
+                continue
+        else:
+            starts_utc = None
+
+        ends_at = _parse_iso_datetime(str(published.get("to") or ""))
+        if ends_at is not None:
+            ends_utc = (
+                ends_at.astimezone(UTC)
+                if ends_at.tzinfo is not None
+                else ends_at.replace(tzinfo=UTC)
+            )
+            if ref_now > ends_utc + timedelta(minutes=15):
+                continue
+        else:
+            ends_utc = None
+
+        desc = str(item.get("description") or "").strip() or "OmaWatti maintenance outage"
+        return OutageInfo(
+            description=desc[:200],
+            route=route or "all",
+            starts_at=starts_utc,
+            ends_at=ends_utc,
+        )
+
+    return None
 
 
 def _ambiguous_fall_back_utc_hours(
@@ -514,11 +614,13 @@ class OmaWattiClient:
         username: str,
         password: str,
         base_url: str = API_BASE_URL,
+        outage_url: str = API_OUTAGE_URL,
     ) -> None:
         self._session = session
         self._username = username
         self._password = password
         self._base_url = base_url.rstrip("/")
+        self._outage_url = outage_url.rstrip("/")
         self._token: str | None = None
         self._token_obtained_at: float = 0.0
         self._customer_number: str | None = None
@@ -536,12 +638,49 @@ class OmaWattiClient:
             and (time.monotonic() - self._token_obtained_at) < TOKEN_TTL_SECONDS
         )
 
+    async def async_get_active_outage(
+        self,
+        *,
+        routes: tuple[str, ...] = OUTAGE_ROUTES_ALL,
+    ) -> OutageInfo | None:
+        """Best-effort check of OmaWatti's public outage endpoint."""
+        headers = {"Accept": "application/json"}
+        try:
+            async with asyncio.timeout(
+                min(REQUEST_TIMEOUT_SECONDS, OUTAGE_TIMEOUT_SECONDS)
+            ):
+                async with self._session.get(
+                    self._outage_url, headers=headers
+                ) as resp:
+                    if resp.status >= 400:
+                        return None
+                    body = await resp.json(content_type=None)
+        except Exception as err:
+            _LOGGER.debug("Unable to read OmaWatti outage status: %s", err)
+            return None
+        return parse_active_outage(body, routes=routes)
+
+    async def _async_raise_if_outage(
+        self,
+        *,
+        routes: tuple[str, ...] = OUTAGE_ROUTES_ALL,
+    ) -> None:
+        """Raise OmaWattiOutageError if OmaWatti reports an active outage."""
+        outage = await self.async_get_active_outage(routes=routes)
+        if outage is not None:
+            raise OmaWattiOutageError(
+                f"OmaWatti maintenance outage active: {outage.description}",
+                outage=outage,
+            )
+
     async def async_authenticate(self, *, force: bool = False) -> tuple[str, str]:
         """Authenticate against OmaWatti and cache the JWT token."""
         async with self._auth_lock:
-            if (
-                not force
-                and self._token_is_valid()
+            if force:
+                self._token = None
+                self._token_obtained_at = 0.0
+            elif (
+                self._token_is_valid()
                 and self._token is not None
                 and self._customer_number is not None
             ):
@@ -559,40 +698,66 @@ class OmaWattiClient:
                 "Content-Type": "application/json;charset=UTF-8",
                 "Accept": "application/json",
             }
+            status = 0
+            body: Any = None
+            json_err: Exception | None = None
             try:
                 async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
                     async with self._session.post(
                         url, json=payload, headers=headers
                     ) as resp:
-                        if resp.status in (401, 403):
-                            raise OmaWattiAuthError(
-                                f"Invalid OmaWatti credentials (HTTP {resp.status})"
-                            )
-                        if resp.status >= 400:
-                            # OmaWatti may return 400/404 for unknown userID
-                            if resp.status in (400, 404):
-                                raise OmaWattiAuthError(
-                                    f"OmaWatti login rejected (HTTP {resp.status})"
-                                )
-                            raise OmaWattiApiError(
-                                f"OmaWatti auth failed (HTTP {resp.status})"
-                            )
-                        body = await resp.json(content_type=None)
-            except (OmaWattiAuthError, OmaWattiApiError):
-                raise
+                        status = resp.status
+                        if status < 400:
+                            try:
+                                body = await resp.json(content_type=None)
+                            except Exception as err:
+                                json_err = err
             except TimeoutError as err:
                 raise OmaWattiApiError("Timeout authenticating to OmaWatti") from err
             except Exception as err:
                 raise OmaWattiApiError(f"Network error during OmaWatti auth: {err}") from err
 
-            if not isinstance(body, dict) or not body.get("success"):
+            if status in (401, 403):
+                await self._async_raise_if_outage(routes=OUTAGE_ROUTES_AUTH)
+                raise OmaWattiAuthError(
+                    f"Invalid OmaWatti credentials (HTTP {status})"
+                )
+            if status in (400, 404):
+                # OmaWatti may return 400/404 for unknown userID or during CRM maintenance
+                await self._async_raise_if_outage(routes=OUTAGE_ROUTES_AUTH)
+                raise OmaWattiAuthError(
+                    f"OmaWatti login rejected (HTTP {status})"
+                )
+            if status >= 400:
+                await self._async_raise_if_outage(routes=OUTAGE_ROUTES_AUTH)
+                raise OmaWattiApiError(f"OmaWatti auth failed (HTTP {status})")
+
+            if json_err is not None:
+                await self._async_raise_if_outage(routes=OUTAGE_ROUTES_AUTH)
+                raise OmaWattiApiError(
+                    "Invalid JSON response from OmaWatti auth"
+                ) from json_err
+
+            if not isinstance(body, dict):
+                await self._async_raise_if_outage(routes=OUTAGE_ROUTES_AUTH)
+                raise OmaWattiApiError(
+                    "Unexpected non-object JSON from OmaWatti auth"
+                )
+
+            if not body.get("success"):
+                await self._async_raise_if_outage(routes=OUTAGE_ROUTES_AUTH)
                 raise OmaWattiAuthError("OmaWatti authentication unsuccessful")
 
-            data = body.get("data") or {}
+            data = body.get("data")
+            if not isinstance(data, dict):
+                data = {}
             token = str(data.get("token") or "").strip()
             customer_number = str(data.get("customerNumber") or "").strip()
             if not token or not customer_number:
-                raise OmaWattiAuthError("OmaWatti response missing token or customerNumber")
+                await self._async_raise_if_outage(routes=OUTAGE_ROUTES_AUTH)
+                raise OmaWattiApiError(
+                    "OmaWatti response missing token or customerNumber"
+                )
 
             self._token = token
             self._customer_number = customer_number
@@ -614,28 +779,23 @@ class OmaWattiClient:
             "Accept": "application/json",
         }
 
+        status = 0
+        error_text = ""
+        body: Any = None
+        json_err: Exception | None = None
         try:
             async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
                 async with self._session.get(
                     url, params=params, headers=headers
                 ) as resp:
-                    if resp.status == 401 and _allow_reauth:
-                        await self.async_authenticate(force=True)
-                        return await self._async_get_json(
-                            endpoint, params=params, _allow_reauth=False
-                        )
-                    if resp.status in (401, 403):
-                        raise OmaWattiAuthError(
-                            f"Unauthorized calling {endpoint} (HTTP {resp.status})"
-                        )
-                    if resp.status >= 400:
-                        text = await resp.text()
-                        raise OmaWattiApiError(
-                            f"OmaWatti {endpoint} failed (HTTP {resp.status}): {text[:200]}"
-                        )
-                    body = await resp.json(content_type=None)
-        except (OmaWattiAuthError, OmaWattiApiError):
-            raise
+                    status = resp.status
+                    if status >= 400 and status not in (401, 403):
+                        error_text = await resp.text()
+                    elif status < 400:
+                        try:
+                            body = await resp.json(content_type=None)
+                        except Exception as err:
+                            json_err = err
         except TimeoutError as err:
             raise OmaWattiApiError(f"Timeout calling OmaWatti {endpoint}") from err
         except Exception as err:
@@ -643,9 +803,32 @@ class OmaWattiClient:
                 f"Network error calling OmaWatti {endpoint}: {err}"
             ) from err
 
+        if status == 401 and _allow_reauth:
+            await self.async_authenticate(force=True)
+            return await self._async_get_json(
+                endpoint, params=params, _allow_reauth=False
+            )
+        if status in (401, 403):
+            await self._async_raise_if_outage(routes=OUTAGE_ROUTES_ALL)
+            raise OmaWattiAuthError(
+                f"Unauthorized calling {endpoint} (HTTP {status})"
+            )
+        if status >= 400:
+            await self._async_raise_if_outage(routes=OUTAGE_ROUTES_ALL)
+            raise OmaWattiApiError(
+                f"OmaWatti {endpoint} failed (HTTP {status}): {error_text[:200]}"
+            )
+        if json_err is not None:
+            await self._async_raise_if_outage(routes=OUTAGE_ROUTES_ALL)
+            raise OmaWattiApiError(
+                f"Invalid JSON response from {endpoint}"
+            ) from json_err
+
         if not isinstance(body, dict):
+            await self._async_raise_if_outage(routes=OUTAGE_ROUTES_ALL)
             raise OmaWattiApiError(f"Unexpected non-object JSON from {endpoint}")
         if body.get("success") is False:
+            await self._async_raise_if_outage(routes=OUTAGE_ROUTES_ALL)
             raise OmaWattiApiError(
                 f"OmaWatti {endpoint} reported error: {body.get('errors')}"
             )
